@@ -3,7 +3,9 @@
 // Your Master Database Link is permanently saved here:
 // ==========================================
 const MASTER_DB_URL = "https://docs.google.com/spreadsheets/d/1RJ-4CCGSqYm7fAM5XkQ8rFDzKyZOiADf-H8_OX8DxJI/edit";
+const MASTER_DB_ID = "1RJ-4CCGSqYm7fAM5XkQ8rFDzKyZOiADf-H8_OX8DxJI";
 const DAILY_BALANCE_BASE_FOLDER_ID = "1iDd2ME2b6coX8GO6Dkom5u9jldkRSwVg";
+const WEEKLY_REPORTS_FOLDER_ID = "1nL2DVdPgHrijXBtDEPudcuQ4wGIraaPy";
 // Optional: Paste direct URL to the monthly Drivers Daily Balance sheet (e.g. October) to guarantee 100% direct access:
 const MONTHLY_BALANCE_FILE_URL = "";
 
@@ -13,13 +15,15 @@ const MONTHLY_BALANCE_FILE_URL = "";
  */
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
-  ui.createMenu('AYOAH Automation')
-    .addItem('1. Setup Advances & Local Settings', 'setupInitialSheets')
+  const moreToolsMenu = ui.createMenu('🛠️ More Tools')
+    .addItem('📂 Process a Specific Sheet URL', 'processSpecificWeeklyUrl')
+    .addItem('🔍 Diagnose Daily Balance File', 'diagnoseDailyBalanceConnection');
+
+  ui.createMenu('Weekly Payroll')
+    .addItem('🚀 Process Latest Weekly Payroll (1-Click)', 'processLatestWeeklyPayroll')
+    .addItem('🔄 Re-Generate Payslip (After Edits)', 'regenerateLatestPayslip')
     .addSeparator()
-    .addItem('2. Generate Payslip', 'runCompletePayroll')
-    .addSeparator()
-    .addItem('🧪 Test Daily Balance Reader', 'testDailyBalanceReader')
-    .addItem('🔍 Diagnose Daily Balance File', 'diagnoseDailyBalanceConnection')
+    .addSubMenu(moreToolsMenu)
     .addToUi();
 }
 
@@ -28,11 +32,367 @@ function onOpen() {
  */
 function getMasterDatabase() {
   try {
+    const activeSS = SpreadsheetApp.getActiveSpreadsheet();
+    if (activeSS && activeSS.getId() === MASTER_DB_ID) {
+      return activeSS;
+    }
     return SpreadsheetApp.openByUrl(MASTER_DB_URL);
   } catch (e) {
     SpreadsheetApp.getUi().alert("Error: Could not open Master Database. Please check if the link at the top of the script is correct.");
     return null;
   }
+}
+
+/**
+ * Helper: Extracts a Google Spreadsheet ID from a URL or raw ID string.
+ */
+function extractSpreadsheetId(input) {
+  if (!input) return null;
+  const trimmed = String(input).trim();
+  const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (urlMatch) return urlMatch[1];
+  if (/^[a-zA-Z0-9-_]{20,}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+/**
+ * Helper: Persists the active weekly target sheet info in DocumentProperties.
+ */
+function saveLastTargetSheet(ss) {
+  if (!ss) return;
+  PropertiesService.getDocumentProperties().setProperties({
+    WEEKLY_TARGET_ID: ss.getId(),
+    WEEKLY_TARGET_URL: ss.getUrl(),
+    WEEKLY_TARGET_NAME: ss.getName()
+  });
+}
+
+/**
+ * Helper: Prompts for a weekly Sheet URL/ID, validates it, and saves it as the active target.
+ */
+function promptAndSaveWeeklySpreadsheet() {
+  const ui = SpreadsheetApp.getUi();
+  const resp = ui.prompt(
+    "📂 Process a Specific Weekly Sheet",
+    "Paste the Google Sheets URL (or Spreadsheet ID) for the weekly Payables file:",
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (resp.getSelectedButton() !== ui.Button.OK) return null;
+
+  const id = extractSpreadsheetId(resp.getResponseText());
+  if (!id) {
+    ui.alert("❌ Invalid link or ID.\n\nPlease paste a valid Google Sheets URL or Spreadsheet ID.");
+    return null;
+  }
+
+  if (id === MASTER_DB_ID) {
+    ui.alert("❌ Invalid Target.\n\nYou cannot target the Master Database itself as a weekly payables sheet.");
+    return null;
+  }
+
+  let targetSS;
+  try {
+    targetSS = SpreadsheetApp.openById(id);
+  } catch (e) {
+    ui.alert(
+      "❌ Could not open the spreadsheet (ID: " + id + ").\n\n" +
+      "Please make sure:\n" +
+      "1. You have edit access to the file.\n" +
+      "2. If it was uploaded as an Excel (.xlsx) file, use '🚀 Process Latest Weekly Payroll (1-Click)' or click File -> Save as Google Sheets first.\n\n" +
+      "Details: " + e.message
+    );
+    return null;
+  }
+
+  saveLastTargetSheet(targetSS);
+  return targetSS;
+}
+
+/**
+ * Resolves the target weekly spreadsheet (saved target if configured, or Local Mode active spreadsheet).
+ */
+function getTargetSpreadsheet() {
+  const ui = SpreadsheetApp.getUi();
+  const activeSS = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getDocumentProperties();
+  const targetId = props.getProperty("WEEKLY_TARGET_ID");
+
+  if (targetId) {
+    if (targetId === MASTER_DB_ID) {
+      props.deleteProperty("WEEKLY_TARGET_ID");
+      props.deleteProperty("WEEKLY_TARGET_URL");
+      props.deleteProperty("WEEKLY_TARGET_NAME");
+      ui.alert("❌ Invalid Target.\n\nSaved target pointed to the Master Database and has been cleared.");
+      return null;
+    }
+    try {
+      return SpreadsheetApp.openById(targetId);
+    } catch (e) {
+      ui.alert(
+        "❌ Could not open the saved Weekly Sheet (ID: " + targetId + ").\n\n" +
+        "Please run '🚀 Process Latest Weekly Payroll (1-Click)' or '📂 Process a Specific Sheet URL'.\n\nDetails: " + e.message
+      );
+      return null;
+    }
+  }
+
+  if (activeSS && activeSS.getId() === MASTER_DB_ID) {
+    return promptAndSaveWeeklySpreadsheet();
+  }
+
+  return activeSS;
+}
+
+/**
+ * Helper: Safely activates a tab only when operating on the currently open spreadsheet (Local Mode).
+ */
+function safeActivateSheet(ss, sheet) {
+  try {
+    const activeSS = SpreadsheetApp.getActiveSpreadsheet();
+    if (activeSS && ss && activeSS.getId() === ss.getId() && sheet) {
+      ss.setActiveSheet(sheet);
+    }
+  } catch (e) {}
+}
+
+/**
+ * Recursively scans the Weekly Reports folder and its Month/Year subfolders for the most recently updated spreadsheet.
+ */
+function findLatestWeeklyReportFile(rootFolderId) {
+  let rootFolder;
+  try {
+    rootFolder = DriveApp.getFolderById(rootFolderId);
+  } catch (e) {
+    throw new Error("Could not open Weekly Reports folder (ID: " + rootFolderId + "): " + e.message);
+  }
+
+  let best = null;
+
+  function scanFolder(folder, pathPrefix, depth) {
+    const files = folder.getFiles();
+    while (files.hasNext()) {
+      const file = files.next();
+      if (file.isTrashed()) continue;
+
+      const name = file.getName();
+      if (name.startsWith("~$")) continue;
+
+      const mime = file.getMimeType();
+      const isGoogleSheet = mime === MimeType.GOOGLE_SHEETS;
+      const isExcel =
+        mime === MimeType.MICROSOFT_EXCEL ||
+        mime === MimeType.MICROSOFT_EXCEL_LEGACY ||
+        /\.(xlsx|xls)$/i.test(name);
+
+      if (!isGoogleSheet && !isExcel) continue;
+
+      const updatedMs = file.getLastUpdated().getTime();
+      if (!best || updatedMs > best.updatedMs) {
+        best = {
+          file: file,
+          folder: folder,
+          folderPath: pathPrefix,
+          updatedMs: updatedMs
+        };
+      }
+    }
+
+    if (depth < 3) {
+      const subFolders = folder.getFolders();
+      while (subFolders.hasNext()) {
+        const sub = subFolders.next();
+        if (sub.isTrashed()) continue;
+        const nextPath = pathPrefix ? pathPrefix + " / " + sub.getName() : sub.getName();
+        scanFolder(sub, nextPath, depth + 1);
+      }
+    }
+  }
+
+  scanFolder(rootFolder, rootFolder.getName(), 0);
+  return best;
+}
+
+/**
+ * Opens a Google Sheet directly or auto-converts an Excel (.xlsx/.xls) file into a native Google Sheet in the same folder.
+ */
+function ensureGoogleSheet(candidate) {
+  const file = candidate.file;
+  if (file.getMimeType() === MimeType.GOOGLE_SHEETS) {
+    return {
+      ss: SpreadsheetApp.openById(file.getId()),
+      converted: false,
+      name: file.getName(),
+      folderPath: candidate.folderPath
+    };
+  }
+
+  const baseName = file.getName().replace(/\.(xlsx|xls)$/i, "").trim();
+  const existing = candidate.folder.getFilesByName(baseName);
+  while (existing.hasNext()) {
+    const f = existing.next();
+    if (!f.isTrashed() && f.getMimeType() === MimeType.GOOGLE_SHEETS && f.getLastUpdated().getTime() >= candidate.updatedMs) {
+      return {
+        ss: SpreadsheetApp.openById(f.getId()),
+        converted: false,
+        name: f.getName(),
+        folderPath: candidate.folderPath
+      };
+    }
+  }
+
+  if (typeof Drive === "undefined" || !Drive.Files) {
+    throw new Error("Google Drive API (v3) Advanced Service is not enabled in this Apps Script project.");
+  }
+
+  const copied = Drive.Files.copy(
+    {
+      name: baseName,
+      mimeType: MimeType.GOOGLE_SHEETS,
+      parents: [candidate.folder.getId()]
+    },
+    file.getId(),
+    { supportsAllDrives: true }
+  );
+
+  return {
+    ss: SpreadsheetApp.openById(copied.id),
+    converted: true,
+    name: baseName,
+    folderPath: candidate.folderPath
+  };
+}
+
+/**
+ * Unified 1-Click Pipeline:
+ * 1. Builds Advances & Settings + Stamps Promos
+ * 2. Verifies Daily Balance Trip Counts
+ * 3. Generates PaySlip + Updates Master DB Loans (or asks on mismatch)
+ */
+function runFullPayrollPipeline(ss, metaInfo) {
+  const ui = SpreadsheetApp.getUi();
+  const info = metaInfo || {};
+  saveLastTargetSheet(ss);
+
+  const step1 = setupInitialSheets(ss, { silent: true });
+  if (!step1 || !step1.ok) return;
+
+  const testRes = testDailyBalanceReader(ss, { silent: true });
+  if (!testRes || !testRes.ok) return;
+
+  if (testRes.mismatchCount > 0) {
+    const promptMsg =
+      "Daily Balance found " + testRes.mismatchCount + " trip count mismatch(es) out of " + testRes.totalDrivers + " drivers:\n\n" +
+      testRes.summaryLines.join("\n") + "\n\n" +
+      "A full audit is saved in 'Daily_Balance_Test_Report'.\n" +
+      "Do you still want to generate PaySlips (preserving Payables summary totals)?";
+
+    const choice = ui.alert("⚠️ Trip Count Mismatch Detected", promptMsg, ui.ButtonSet.YES_NO);
+    if (choice !== ui.Button.YES) {
+      ui.alert(
+        "⏸️ Payroll Paused Before Generating PaySlips.\n\n" +
+        "📄 Target Sheet: " + ss.getName() + "\n" +
+        "🔗 Open Sheet: " + ss.getUrl() + "\n\n" +
+        "Inspect 'Daily_Balance_Test_Report', then run '🔄 Re-Generate Payslip (After Edits)' when ready."
+      );
+      return;
+    }
+  }
+
+  const step2 = runCompletePayroll(ss, { silent: true });
+  if (!step2 || !step2.ok) return;
+
+  const convertBadge = info.converted ? " (Auto-converted from Excel)" : "";
+  const folderLine = info.folderPath ? "\n📁 Folder: " + info.folderPath : "";
+  const checkLine = testRes.mismatchCount === 0
+    ? "✅ All " + testRes.matchCount + " drivers matched 100%"
+    : "⚠️ " + testRes.mismatchCount + " mismatch(es) (Payables totals preserved)";
+
+  ui.alert(
+    "🎉 Weekly Payroll Complete!\n\n" +
+    "📄 File: " + ss.getName() + convertBadge + folderLine + "\n" +
+    "📅 Period: " + testRes.periodStr + "\n" +
+    "🧪 Daily Balance Check: " + checkLine + "\n" +
+    "💰 Payslips: ✅ Generated & Master DB updated\n" +
+    "🔗 Open Sheet: " + ss.getUrl() + "\n\n" +
+    "💡 Tip: If you add any Advances or Manual Overrides in Settings, click '🔄 Re-Generate Payslip (After Edits)'."
+  );
+}
+
+/**
+ * 1-Click Menu Entry: Finds newest uploaded file in Weekly reports (including Month subfolders), converts if Excel, and runs full payroll.
+ */
+function processLatestWeeklyPayroll() {
+  const ui = SpreadsheetApp.getUi();
+  let candidate;
+  try {
+    candidate = findLatestWeeklyReportFile(WEEKLY_REPORTS_FOLDER_ID);
+  } catch (e) {
+    ui.alert("❌ Drive Scan Error:\n\n" + e.message);
+    return;
+  }
+
+  if (!candidate) {
+    ui.alert("❌ No Weekly Report Found!\n\nNo Google Sheet or Excel (.xlsx/.xls) file was found inside the 'Weekly reports' folder or its subfolders.");
+    return;
+  }
+
+  let resolved;
+  try {
+    resolved = ensureGoogleSheet(candidate);
+  } catch (e) {
+    ui.alert("❌ Conversion Error:\n\nCould not open or convert '" + candidate.file.getName() + "'.\n\nDetails: " + e.message);
+    return;
+  }
+
+  runFullPayrollPipeline(resolved.ss, resolved);
+}
+
+/**
+ * Menu Entry: Re-generates PaySlip on the last targeted weekly sheet after manual edits to Advances or Settings.
+ */
+function regenerateLatestPayslip() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getDocumentProperties();
+  const targetId = props.getProperty("WEEKLY_TARGET_ID");
+
+  let ss = null;
+  if (targetId && targetId !== MASTER_DB_ID) {
+    try {
+      ss = SpreadsheetApp.openById(targetId);
+    } catch (e) {
+      ss = null;
+    }
+  }
+
+  if (!ss) {
+    try {
+      const candidate = findLatestWeeklyReportFile(WEEKLY_REPORTS_FOLDER_ID);
+      if (candidate) {
+        const resolved = ensureGoogleSheet(candidate);
+        ss = resolved.ss;
+      }
+    } catch (e) {
+      ui.alert("❌ Could not locate a weekly sheet to re-generate:\n\n" + e.message);
+      return;
+    }
+  }
+
+  if (!ss) {
+    ui.alert("❌ No weekly sheet found. Run '🚀 Process Latest Weekly Payroll (1-Click)' first.");
+    return;
+  }
+
+  saveLastTargetSheet(ss);
+  runCompletePayroll(ss, { silent: false });
+}
+
+/**
+ * More Tools Entry: Prompts for a specific weekly Google Sheet URL and runs the full 1-Click pipeline on it.
+ */
+function processSpecificWeeklyUrl() {
+  const targetSS = promptAndSaveWeeklySpreadsheet();
+  if (!targetSS) return;
+  runFullPayrollPipeline(targetSS, { converted: false, folderPath: "Manual URL" });
 }
 
 /**
@@ -177,10 +537,12 @@ function findPayablesSheet(ss) {
     }
   }
 
-  let active = ss.getActiveSheet();
-  if (active && !["Advances", "Settings", "PaySlip"].includes(active.getName())) {
-    return active;
-  }
+  try {
+    let active = ss.getActiveSheet();
+    if (active && !["Advances", "Settings", "PaySlip"].includes(active.getName())) {
+      return active;
+    }
+  } catch (e) {}
 
   for (let s of ss.getSheets()) {
     if (!["Advances", "Settings", "PaySlip"].includes(s.getName())) {
@@ -345,8 +707,10 @@ function parsePayablesSheet(sheet, tz) {
 /**
  * Step 1: Creates the Local Dashboard AND Stamps the Master Database (Promos)!
  */
-function setupInitialSheets() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function setupInitialSheets(targetSS, options) {
+  const silent = !!(options && options.silent);
+  const ss = targetSS || getTargetSpreadsheet();
+  if (!ss) return { ok: false };
 
   // --- 1. SETUP LOCAL ADVANCES SHEET ---
   const advName = "Advances";
@@ -379,7 +743,8 @@ function setupInitialSheets() {
   if (payablesSheet && isPayablesSheet(payablesSheet)) {
     let parsedData = parsePayablesSheet(payablesSheet, tz);
     if (!parsedData || Object.keys(parsedData.driverInfo).length === 0) {
-      return SpreadsheetApp.getUi().alert("Error: Found payables sheet '" + payablesSheet.getName() + "', but could not parse driver rows. Please check headers and data.");
+      SpreadsheetApp.getUi().alert("Error: Found payables sheet '" + payablesSheet.getName() + "', but could not parse driver rows. Please check headers and data.");
+      return { ok: false };
     }
     driverInfo = parsedData.driverInfo;
     driverDebits = parsedData.driverDebits;
@@ -429,7 +794,8 @@ function setupInitialSheets() {
       stampString = Utilities.formatDate(stampDate, tz, "MM/dd/yyyy");
     }
   } else {
-    return SpreadsheetApp.getUi().alert("Advances created. Could not find 'AYOAH GO Drivers — payables' or 'Trip Information' with data.");
+    SpreadsheetApp.getUi().alert("Advances created. Could not find 'AYOAH GO Drivers — payables' or 'Trip Information' with data.");
+    return { ok: false };
   }
 
   // --- 3. LOAD ADVANCES AND DEBITS (For Dashboard Prediction Accuracy) ---
@@ -479,10 +845,13 @@ function setupInitialSheets() {
 
   // --- 5. FETCH MASTER DB (PROMOS & LOANS) ---
   let masterDB = getMasterDatabase();
-  if (!masterDB) return;
+  if (!masterDB) return { ok: false };
 
   let masterSetSheet = masterDB.getSheetByName("Settings");
-  if (!masterSetSheet) return SpreadsheetApp.getUi().alert("Error: 'Settings' sheet missing in Master Database!");
+  if (!masterSetSheet) {
+    SpreadsheetApp.getUi().alert("Error: 'Settings' sheet missing in Master Database!");
+    return { ok: false };
+  }
 
   let masterData = [];
   if (masterSetSheet.getLastRow() >= 2) {
@@ -531,11 +900,14 @@ function setupInitialSheets() {
       missingListStr + "\n\n" +
       "👉 Please open the Master Database 'Settings' sheet, enter their starting date in Column B (e.g. MM/DD/YYYY), and click 'Setup Advances & Local Settings' again.";
     SpreadsheetApp.getUi().alert(msg);
-    return;
+    return { ok: false };
   }
 
   let masterLoanSheet = masterDB.getSheetByName("Loans");
-  if (!masterLoanSheet) return SpreadsheetApp.getUi().alert("Error: 'Loans' sheet missing in Master Database!");
+  if (!masterLoanSheet) {
+    SpreadsheetApp.getUi().alert("Error: 'Loans' sheet missing in Master Database!");
+    return { ok: false };
+  }
 
   let activeLoans = {};
   let stampDateObj = new Date(stampString);
@@ -859,7 +1231,10 @@ function setupInitialSheets() {
     localSettingsSheet.setColumnWidth(c, localSettingsSheet.getColumnWidth(c) + 20);
   }
 
-  SpreadsheetApp.getUi().alert(updateMessage);
+  if (!silent) {
+    SpreadsheetApp.getUi().alert("📁 Target Sheet: " + ss.getName() + "\n\n" + updateMessage);
+  }
+  return { ok: true, message: updateMessage };
 }
 /**
  * Helper: Resiliently matches a driver's name in the daily balance map
@@ -1268,14 +1643,16 @@ function fetchDailyBalanceBreakdown(period, tz) {
 /**
  * Step 2: Generates Payslip for the new Payables sheet workflow using Daily Balance breakdown.
  */
-function generatePayablesPayslip(ss, payablesSheet, localSetSheet, finalRates, additionalPayments) {
+function generatePayablesPayslip(ss, payablesSheet, localSetSheet, finalRates, additionalPayments, options) {
+  const silent = !!(options && options.silent);
   const HEADER_BLUE = "#CFE2F3";
   const BORDER_BLUE = "#3d85c6";
   const tz = ss.getSpreadsheetTimeZone();
 
   let payablesData = parsePayablesSheet(payablesSheet, tz);
   if (!payablesData || !payablesData.period) {
-    return SpreadsheetApp.getUi().alert("Error: Could not parse pay period or driver rows from 'AYOAH GO Drivers — payables'.");
+    SpreadsheetApp.getUi().alert("Error: Could not parse pay period or driver rows from 'AYOAH GO Drivers — payables'.");
+    return { ok: false };
   }
 
   let stampDate = payablesData.stampDate;
@@ -1598,10 +1975,10 @@ function generatePayablesPayslip(ss, payablesSheet, localSetSheet, finalRates, a
 
   if (paySheet.getMaxRows() > currentRow) paySheet.deleteRows(currentRow + 1, paySheet.getMaxRows() - currentRow);
   if (paySheet.getMaxColumns() > 7) paySheet.deleteColumns(8, paySheet.getMaxColumns() - 7);
-  ss.setActiveSheet(paySheet);
+  safeActivateSheet(ss, paySheet);
 
   // Update Master DB Loans if needed
-  let alertMessage = "Payslips successfully generated!";
+  let alertMessage = "Payslips successfully generated in '" + ss.getName() + "'!";
   if (masterLoanUpdates.length > 0 && masterLoanSheet) {
     masterLoanUpdates.forEach(upd => {
       let r = masterLoanData[upd.idx];
@@ -1639,16 +2016,20 @@ function generatePayablesPayslip(ss, payablesSheet, localSetSheet, finalRates, a
       "👉 To diagnose which file Google Drive is opening, click 'AYOAH Automation -> 🔍 3. Diagnose Daily Balance File'.\n" +
       "👉 Or paste the exact sheet link directly into MONTHLY_BALANCE_FILE_URL at the top of Code.js.";
 
-    SpreadsheetApp.getUi().alert(warnMsg);
-  } else {
+    if (!silent) {
+      SpreadsheetApp.getUi().alert(warnMsg);
+    }
+  } else if (!silent) {
     SpreadsheetApp.getUi().alert(alertMessage);
   }
+  return { ok: true, message: alertMessage, discrepancies: discrepancyList };
 }
 
 /**
  * Legacy Step 2: Generates Payslips for original 'Trip Information' sheet.
  */
-function generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additionalPayments) {
+function generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additionalPayments, options) {
+  const silent = !!(options && options.silent);
   const HEADER_BLUE = "#CFE2F3";
   const BORDER_BLUE = "#3d85c6";
   const lastRow = tripSheet.getLastRow();
@@ -1959,10 +2340,10 @@ function generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additio
 
   if (paySheet.getMaxRows() > currentRow) paySheet.deleteRows(currentRow + 1, paySheet.getMaxRows() - currentRow);
   if (paySheet.getMaxColumns() > 7) paySheet.deleteColumns(8, paySheet.getMaxColumns() - 7);
-  ss.setActiveSheet(paySheet);
+  safeActivateSheet(ss, paySheet);
 
   // --- FINALIZE IDEMPOTENT 100% AUTOMATED DB STAMPING FOR LOANS ---
-  let alertMessage = "Payslips successfully generated!";
+  let alertMessage = "Payslips successfully generated in '" + ss.getName() + "'!";
   if (masterLoanUpdates.length > 0 && masterLoanSheet) {
     masterLoanUpdates.forEach(upd => {
       let r = masterLoanData[upd.idx];
@@ -1981,18 +2362,25 @@ function generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additio
     alertMessage += "\n\n(Master Database 'Loans' sheet has been securely updated. All balances auto-calculated. The system locked the dates so you can safely re-run this file without double counting!).";
   }
 
-  SpreadsheetApp.getUi().alert(alertMessage);
+  if (!silent) {
+    SpreadsheetApp.getUi().alert(alertMessage);
+  }
+  return { ok: true, message: alertMessage, discrepancies: [] };
 }
 
 /**
  * Step 2: Master function. Generates Payslips AND Deducts Loans.
  * Dispatches to generatePayablesPayslip for new payables sheet or generateLegacyPayslip for legacy Trip Information sheet.
  */
-function runCompletePayroll() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function runCompletePayroll(targetSS, options) {
+  const ss = targetSS || getTargetSpreadsheet();
+  if (!ss) return { ok: false };
 
   const localSetSheet = ss.getSheetByName("Settings");
-  if (!localSetSheet) return SpreadsheetApp.getUi().alert("Error: Run Step 1 first to generate the Settings sheet.");
+  if (!localSetSheet) {
+    SpreadsheetApp.getUi().alert("Error: Run Step 1 first to generate the Settings sheet.");
+    return { ok: false };
+  }
 
   let finalRates = {};
   let additionalPayments = {};
@@ -2020,16 +2408,15 @@ function runCompletePayroll() {
   const tripSheet = ss.getSheetByName("Trip Information");
 
   if (payablesSheet && isPayablesSheet(payablesSheet)) {
-    generatePayablesPayslip(ss, payablesSheet, localSetSheet, finalRates, additionalPayments);
-    return;
+    return generatePayablesPayslip(ss, payablesSheet, localSetSheet, finalRates, additionalPayments, options);
   }
 
   if (tripSheet && tripSheet.getLastRow() >= 3) {
-    generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additionalPayments);
-    return;
+    return generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additionalPayments, options);
   }
 
-  return SpreadsheetApp.getUi().alert("Error: Neither 'AYOAH GO Drivers — payables' nor 'Trip Information' sheet was found.");
+  SpreadsheetApp.getUi().alert("Error: Neither 'AYOAH GO Drivers — payables' nor 'Trip Information' sheet was found.");
+  return { ok: false };
 }
 
 /**
@@ -2038,7 +2425,8 @@ function runCompletePayroll() {
  * Can be run from the 'AYOAH Automation -> 🔍 3. Diagnose Daily Balance File' menu.
  */
 function diagnoseDailyBalanceConnection() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getTargetSpreadsheet();
+  if (!ss) return;
   const tz = ss.getSpreadsheetTimeZone();
 
   let log = [];
@@ -2131,9 +2519,9 @@ function diagnoseDailyBalanceConnection() {
   diagSheet = ss.insertSheet(diagSheetName);
   diagSheet.getRange(1, 1).setValue(log.join("\n")).setFontFamily("Consolas").setFontSize(10);
   diagSheet.setColumnWidth(1, 800);
-  ss.setActiveSheet(diagSheet);
+  safeActivateSheet(ss, diagSheet);
 
-  SpreadsheetApp.getUi().alert("🔍 Diagnostics Complete!\n\nA detailed report has been generated in the '" + diagSheetName + "' sheet tab.");
+  SpreadsheetApp.getUi().alert("🔍 Diagnostics Complete on '" + ss.getName() + "'!\n\nA detailed report has been generated in the '" + diagSheetName + "' sheet tab.");
 }
 
 /**
@@ -2141,20 +2529,22 @@ function diagnoseDailyBalanceConnection() {
  * Compares each driver's trip counts between Payables and Daily Balance,
  * writes an interactive verification table to a 'Daily_Balance_Test_Report' tab, and shows a summary alert.
  */
-function testDailyBalanceReader() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function testDailyBalanceReader(targetSS, options) {
+  const silent = !!(options && options.silent);
+  const ss = targetSS || getTargetSpreadsheet();
+  if (!ss) return { ok: false };
   const tz = ss.getSpreadsheetTimeZone();
 
   let payablesSheet = findPayablesSheet(ss);
   if (!payablesSheet) {
     SpreadsheetApp.getUi().alert("❌ Error: Could not find 'AYOAH GO Drivers — payables' sheet tab.");
-    return;
+    return { ok: false };
   }
 
   let payablesData = parsePayablesSheet(payablesSheet, tz);
   if (!payablesData || !payablesData.period) {
     SpreadsheetApp.getUi().alert("❌ Error: Could not parse pay period or drivers from payables sheet.");
-    return;
+    return { ok: false };
   }
 
   let period = payablesData.period;
@@ -2271,10 +2661,11 @@ function testDailyBalanceReader() {
 
   testSheet.autoResizeColumns(1, HEADERS.length);
   testSheet.setColumnWidth(6, 420); // Width for day breakdowns
-  ss.setActiveSheet(testSheet);
+  safeActivateSheet(ss, testSheet);
 
   let alertTitle = mismatchCount === 0 ? "🎉 SUCCESS: All Trip Counts Match 100%!" : "⚠️ Discrepancies Found";
   let alertBody = `${alertTitle}\n\n` +
+    `📄 Target Sheet: ${ss.getName()}\n` +
     `📁 File Parsed: ${fileName}\n` +
     `📅 Pay Period: ${pStartStr} to ${pEndStr}\n\n` +
     `Drivers Checked: ${sortedDrivers.length}\n` +
@@ -2285,5 +2676,16 @@ function testDailyBalanceReader() {
       ? "👉 Full day-by-day audit is open in the 'Daily_Balance_Test_Report' tab.\nYou can now safely run '2. Generate Payslip'!"
       : "👉 Check the 'Daily_Balance_Test_Report' tab for details.");
 
-  SpreadsheetApp.getUi().alert(alertBody);
+  if (!silent) {
+    SpreadsheetApp.getUi().alert(alertBody);
+  }
+  return {
+    ok: true,
+    matchCount: matchCount,
+    mismatchCount: mismatchCount,
+    totalDrivers: sortedDrivers.length,
+    fileName: fileName,
+    periodStr: pStartStr + " to " + pEndStr,
+    summaryLines: summaryLines
+  };
 }
