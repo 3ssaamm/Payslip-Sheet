@@ -396,6 +396,13 @@ function processSpecificWeeklyUrl() {
 }
 
 /**
+ * Helper: Case-insensitive, whitespace-trimmed alphabetical comparator for driver names.
+ */
+function compareDriverNames(a, b) {
+  return String(a || "").trim().localeCompare(String(b || "").trim(), undefined, { sensitivity: "base" });
+}
+
+/**
  * Helper: Cleans text strings with $ or commas into pure math numbers
  */
 function parseMoney(val) {
@@ -757,7 +764,7 @@ function setupInitialSheets(targetSS, options) {
     let maxTripTime = 0;
 
     tripData.forEach(row => {
-      let driver = row[3];
+      let driver = String(row[3] || "").trim();
       if (!driver) return;
 
       let gross = Number(row[12]) || 0;
@@ -866,6 +873,9 @@ function setupInitialSheets(targetSS, options) {
   // --- 5B. VALIDATE THAT ALL DRIVERS HAVE A STARTING DATE IN MASTER DB ---
   let driversMissingStartDate = [];
   let newDriversAdded = false;
+  let originalMasterOrder = masterData
+    .map(r => String(r[0] || "").trim())
+    .filter(Boolean);
 
   for (let driver in driverInfo) {
     let key = String(driver).trim().toLowerCase();
@@ -885,10 +895,30 @@ function setupInitialSheets(targetSS, options) {
     }
   }
 
-  // If new drivers were added to Master DB array, write them back so user sees their rows ready for start dates
-  if (newDriversAdded) {
+  // Keep Master DB Settings sorted alphabetically by driver name
+  let originalRowCount = masterData.length;
+  masterData = masterData.filter(row => row.some(cell => String(cell || "").trim() !== ""));
+  masterData.sort((a, b) => compareDriverNames(a[0], b[0]));
+  masterIndexMap = {};
+  masterData.forEach((r, i) => {
+    let key = String(r[0] || "").trim().toLowerCase();
+    if (key) masterIndexMap[key] = i;
+  });
+
+  let sortedMasterOrder = masterData
+    .map(r => String(r[0] || "").trim())
+    .filter(Boolean);
+  let masterOrderChanged =
+    masterData.length !== originalRowCount ||
+    sortedMasterOrder.length !== originalMasterOrder.length ||
+    sortedMasterOrder.some((name, idx) => name !== originalMasterOrder[idx]);
+
+  // Write back if new drivers were added or order changed so Master DB stays alphabetical
+  if (newDriversAdded || masterOrderChanged) {
     masterSetSheet.getRange(2, 1, Math.max(masterSetSheet.getLastRow() - 1, 1), 6).clearContent();
-    masterSetSheet.getRange(2, 1, masterData.length, 6).setValues(masterData);
+    if (masterData.length > 0) {
+      masterSetSheet.getRange(2, 1, masterData.length, 6).setValues(masterData);
+    }
   }
 
   // If ANY driver is missing a starting date, HALT and do NOT create the Settings dashboard!
@@ -1134,7 +1164,7 @@ function setupInitialSheets(targetSS, options) {
   }
 
   // --- 8. FORMATTING THE PROFESSIONAL DASHBOARD (FORMULA-FIRST ARCHITECTURE) ---
-  driverRows.sort((a, b) => a.driver.localeCompare(b.driver));
+  driverRows.sort((a, b) => compareDriverNames(a.driver, b.driver));
   localSettingsSheet.getRange("A:O").clearContent().clearFormat();
 
   let newHeaders = ["Driver Name", "Gross Fare", "Tolls", "Price no Toll", "System Rate", "Driver Pay", "Driver Total", "Cash Collected", "Credits & Debits", "Refunds / Additions", "Loan Deduction", "Driver Balance", "Company Fee", "Promo Payments Taken", "Manual Override %"];
@@ -1736,7 +1766,7 @@ function generatePayablesPayslip(ss, payablesSheet, localSetSheet, finalRates, a
   let totalAllBalances = 0;
   let masterLoanUpdates = [];
 
-  let sortedDriverNames = Object.keys(payablesData.driverInfo).sort((a, b) => a.localeCompare(b));
+  let sortedDriverNames = Object.keys(payablesData.driverInfo).sort(compareDriverNames);
 
   let discrepancyList = [];
 
@@ -2041,7 +2071,7 @@ function generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additio
   let maxTripTime = 0;
 
   tripData.forEach(row => {
-    let driver = row[3];
+    let driver = String(row[3] || "").trim();
     let gross = Number(row[12]) || 0;
     let tolls = Number(row[10]) || 0;
     let cash = Number(row[11]) || 0;
@@ -2173,7 +2203,7 @@ function generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additio
 
   let drivers = {};
   tripData.forEach(row => {
-    let name = row[3];
+    let name = String(row[3] || "").trim();
     if (!name) return;
     let tripDate = parseTripDate(row[4], ss.getSpreadsheetTimeZone());
     if (!tripDate) return;
@@ -2201,7 +2231,8 @@ function generateLegacyPayslip(ss, tripSheet, localSetSheet, finalRates, additio
   let totalAllBalances = 0;
   let masterLoanUpdates = [];
 
-  for (let name in drivers) {
+  const sortedDriverNames = Object.keys(drivers).sort(compareDriverNames);
+  for (let name of sortedDriverNames) {
     let d = drivers[name];
 
     paySheet.getRange(currentRow, 2, 1, 5).setValues([["Driver", "Num of Trips", "Price", "Tolls", "Driver Total"]])
@@ -2444,7 +2475,7 @@ function diagnoseDailyBalanceConnection() {
     log.push("Start Date: " + Utilities.formatDate(payablesData.period.start, tz, "yyyy-MM-dd"));
     log.push("End Date: " + Utilities.formatDate(payablesData.period.end, tz, "yyyy-MM-dd"));
     log.push("Drivers in Payables: " + Object.keys(payablesData.driverInfo).length);
-    for (let d in payablesData.driverInfo) {
+    for (let d of Object.keys(payablesData.driverInfo).sort(compareDriverNames)) {
       let inf = payablesData.driverInfo[d];
       log.push(`  • ${d}: ${inf.trips} trips, Net $${inf.net.toFixed(2)}, Tolls $${inf.tolls.toFixed(2)}, Cash $${inf.cash.toFixed(2)}`);
     }
@@ -2561,7 +2592,7 @@ function testDailyBalanceReader(targetSS, options) {
   let mismatchCount = 0;
   let summaryLines = [];
 
-  let sortedDrivers = Object.keys(payablesData.driverInfo).sort((a, b) => a.localeCompare(b));
+  let sortedDrivers = Object.keys(payablesData.driverInfo).sort(compareDriverNames);
 
   for (let name of sortedDrivers) {
     let pInfo = payablesData.driverInfo[name];
